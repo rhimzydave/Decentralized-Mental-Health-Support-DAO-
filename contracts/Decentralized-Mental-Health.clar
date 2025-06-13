@@ -1,0 +1,307 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-insufficient-funds (err u102))
+(define-constant err-already-voted (err u103))
+(define-constant err-proposal-ended (err u104))
+(define-constant err-unauthorized (err u105))
+(define-constant err-invalid-amount (err u106))
+
+(define-data-var next-proposal-id uint u1)
+(define-data-var next-member-id uint u1)
+(define-data-var treasury-balance uint u0)
+
+(define-map members
+  { member-id: uint }
+  {
+    address: principal,
+    contribution-score: uint,
+    join-block: uint,
+    active: bool
+  }
+)
+
+(define-map member-lookup
+  { address: principal }
+  { member-id: uint }
+)
+
+(define-map proposals
+  {
+    proposal-id: uint
+  }
+  {
+    proposer: principal,
+    title: (string-ascii 100),
+    description: (string-ascii 500),
+    funding-amount: uint,
+    votes-for: uint,
+    votes-against: uint,
+    end-block: uint,
+    executed: bool,
+    proposal-type: (string-ascii 20)
+  }
+)
+
+(define-map votes
+  {
+    proposal-id: uint,
+    voter: principal
+  }
+  {
+    vote: bool,
+    voting-power: uint
+  }
+)
+
+(define-map support-requests
+  {
+    request-id: uint
+  }
+  {
+    requester: principal,
+    category: (string-ascii 50),
+    description: (string-ascii 300),
+    urgency: uint,
+    funded-amount: uint,
+    status: (string-ascii 20),
+    created-block: uint
+  }
+)
+
+(define-data-var next-request-id uint u1)
+
+(define-public (join-dao)
+  (let
+    (
+      (member-id (var-get next-member-id))
+      (caller tx-sender)
+    )
+    (asserts! (is-none (map-get? member-lookup { address: caller })) err-unauthorized)
+    (map-set members
+      { member-id: member-id }
+      {
+        address: caller,
+        contribution-score: u0,
+        join-block: stacks-block-height,
+        active: true
+      }
+    )
+    (map-set member-lookup { address: caller } { member-id: member-id })
+    (var-set next-member-id (+ member-id u1))
+    (ok member-id)
+  )
+)
+
+(define-public (contribute-funds (amount uint))
+  (let
+    (
+      (member-data (get-member-data tx-sender))
+    )
+    (asserts! (is-some member-data) err-not-found)
+    (asserts! (> amount u0) err-invalid-amount)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    (var-set treasury-balance (+ (var-get treasury-balance) amount))
+    (update-contribution-score tx-sender amount)
+    (ok true)
+  )
+)
+
+(define-public (create-proposal (title (string-ascii 100)) (description (string-ascii 500)) (funding-amount uint) (proposal-type (string-ascii 20)))
+  (let
+    (
+      (proposal-id (var-get next-proposal-id))
+      (member-data (get-member-data tx-sender))
+    )
+    (asserts! (is-some member-data) err-not-found)
+    (asserts! (<= funding-amount (var-get treasury-balance)) err-insufficient-funds)
+    (map-set proposals
+      { proposal-id: proposal-id }
+      {
+        proposer: tx-sender,
+        title: title,
+        description: description,
+        funding-amount: funding-amount,
+        votes-for: u0,
+        votes-against: u0,
+        end-block: (+ stacks-block-height u144),
+        executed: false,
+        proposal-type: proposal-type
+      }
+    )
+    (var-set next-proposal-id (+ proposal-id u1))
+    (ok proposal-id)
+  )
+)
+
+(define-public (vote-on-proposal (proposal-id uint) (vote bool))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-not-found))
+      (member-data (unwrap! (get-member-data tx-sender) err-not-found))
+      (voting-power (calculate-voting-power tx-sender))
+    )
+    (asserts! (is-none (map-get? votes { proposal-id: proposal-id, voter: tx-sender })) err-already-voted)
+    (asserts! (< stacks-block-height (get end-block proposal)) err-proposal-ended)
+    (map-set votes
+      { proposal-id: proposal-id, voter: tx-sender }
+      { vote: vote, voting-power: voting-power }
+    )
+    (if vote
+      (map-set proposals
+        { proposal-id: proposal-id }
+        (merge proposal { votes-for: (+ (get votes-for proposal) voting-power) })
+      )
+      (map-set proposals
+        { proposal-id: proposal-id }
+        (merge proposal { votes-against: (+ (get votes-against proposal) voting-power) })
+      )
+    )
+    (update-contribution-score tx-sender u10)
+    (ok true)
+  )
+)
+
+(define-public (execute-proposal (proposal-id uint))
+  (let
+    (
+      (proposal (unwrap! (map-get? proposals { proposal-id: proposal-id }) err-not-found))
+    )
+    (asserts! (>= stacks-block-height (get end-block proposal)) err-proposal-ended)
+    (asserts! (not (get executed proposal)) err-unauthorized)
+    (asserts! (> (get votes-for proposal) (get votes-against proposal)) err-unauthorized)
+    (if (is-eq (get proposal-type proposal) "funding")
+      (begin
+        (try! (as-contract (stx-transfer? (get funding-amount proposal) tx-sender (get proposer proposal))))
+        (var-set treasury-balance (- (var-get treasury-balance) (get funding-amount proposal)))
+      )
+      true
+    )
+    (map-set proposals
+      { proposal-id: proposal-id }
+      (merge proposal { executed: true })
+    )
+    (ok true)
+  )
+)
+
+(define-public (create-support-request (category (string-ascii 50)) (description (string-ascii 300)) (urgency uint))
+  (let
+    (
+      (request-id (var-get next-request-id))
+      (member-data (get-member-data tx-sender))
+    )
+    (asserts! (is-some member-data) err-not-found)
+    (asserts! (<= urgency u5) err-invalid-amount)
+    (map-set support-requests
+      { request-id: request-id }
+      {
+        requester: tx-sender,
+        category: category,
+        description: description,
+        urgency: urgency,
+        funded-amount: u0,
+        status: "open",
+        created-block: stacks-block-height
+      }
+    )
+    (var-set next-request-id (+ request-id u1))
+    (ok request-id)
+  )
+)
+
+(define-public (fund-support-request (request-id uint) (amount uint))
+  (let
+    (
+      (request (unwrap! (map-get? support-requests { request-id: request-id }) err-not-found))
+      (member-data (unwrap! (get-member-data tx-sender) err-not-found))
+    )
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (is-eq (get status request) "open") err-unauthorized)
+    (try! (stx-transfer? amount tx-sender (get requester request)))
+    (map-set support-requests
+      { request-id: request-id }
+      (merge request { funded-amount: (+ (get funded-amount request) amount) })
+    )
+    (update-contribution-score tx-sender (/ amount u2))
+    (ok true)
+  )
+)
+
+(define-public (close-support-request (request-id uint))
+  (let
+    (
+      (request (unwrap! (map-get? support-requests { request-id: request-id }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get requester request)) err-unauthorized)
+    (map-set support-requests
+      { request-id: request-id }
+      (merge request { status: "closed" })
+    )
+    (ok true)
+  )
+)
+
+(define-private (get-member-data (address principal))
+  (match (map-get? member-lookup { address: address })
+    member-lookup-data
+    (map-get? members { member-id: (get member-id member-lookup-data) })
+    none
+  )
+)
+
+(define-private (calculate-voting-power (address principal))
+  (match (get-member-data address)
+    member-data
+    (let
+      (
+        (base-power u100)
+        (contribution-bonus (/ (get contribution-score member-data) u10))
+        (tenure-bonus (/ (- stacks-block-height (get join-block member-data)) u1000))
+      )
+      (+ base-power contribution-bonus tenure-bonus)
+    )
+    u0
+  )
+)
+
+(define-private (update-contribution-score (address principal) (points uint))
+  (match (map-get? member-lookup { address: address })
+    member-lookup-data
+    (let
+      (
+        (member-id (get member-id member-lookup-data))
+        (current-member (unwrap-panic (map-get? members { member-id: member-id })))
+      )
+      (map-set members
+        { member-id: member-id }
+        (merge current-member { contribution-score: (+ (get contribution-score current-member) points) })
+      )
+    )
+    false
+  )
+)
+
+(define-read-only (get-proposal (proposal-id uint))
+  (map-get? proposals { proposal-id: proposal-id })
+)
+
+(define-read-only (get-member-info (address principal))
+  (get-member-data address)
+)
+
+(define-read-only (get-support-request (request-id uint))
+  (map-get? support-requests { request-id: request-id })
+)
+
+(define-read-only (get-treasury-balance)
+  (var-get treasury-balance)
+)
+
+(define-read-only (get-voting-power (address principal))
+  (calculate-voting-power address)
+)
+
+(define-read-only (get-vote (proposal-id uint) (voter principal))
+  (map-get? votes { proposal-id: proposal-id, voter: voter })
+)
