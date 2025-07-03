@@ -6,6 +6,11 @@
 (define-constant err-proposal-ended (err u104))
 (define-constant err-unauthorized (err u105))
 (define-constant err-invalid-amount (err u106))
+(define-constant err-alert-not-found (err u107))
+(define-constant err-alert-resolved (err u108))
+(define-constant err-not-responder (err u109))
+
+(define-data-var next-alert-id uint u1)
 
 (define-data-var next-proposal-id uint u1)
 (define-data-var next-member-id uint u1)
@@ -304,4 +309,97 @@
 
 (define-read-only (get-vote (proposal-id uint) (voter principal))
   (map-get? votes { proposal-id: proposal-id, voter: voter })
+)
+
+
+
+(define-map crisis-alerts
+  { alert-id: uint }
+  {
+    severity: uint,
+    location-hint: (string-ascii 50),
+    timestamp: uint,
+    responder-count: uint,
+    status: (string-ascii 20),
+    reward-pool: uint
+  }
+)
+
+(define-map crisis-responses
+  { alert-id: uint, responder: principal }
+  {
+    response-type: (string-ascii 30),
+    contact-info: (string-ascii 100),
+    responded-at: uint
+  }
+)
+
+(define-public (trigger-crisis-alert (severity uint) (location-hint (string-ascii 50)))
+  (let
+    (
+      (alert-id (var-get next-alert-id))
+      (member-data (get-member-data tx-sender))
+    )
+    (asserts! (is-some member-data) err-not-found)
+    (asserts! (<= severity u5) err-invalid-amount)
+    (map-set crisis-alerts
+      { alert-id: alert-id }
+      {
+        severity: severity,
+        location-hint: location-hint,
+        timestamp: stacks-block-height,
+        responder-count: u0,
+        status: "active",
+        reward-pool: u0
+      }
+    )
+    (var-set next-alert-id (+ alert-id u1))
+    (ok alert-id)
+  )
+)
+
+(define-public (respond-to-crisis (alert-id uint) (response-type (string-ascii 30)) (contact-info (string-ascii 100)))
+  (let
+    (
+      (alert (unwrap! (map-get? crisis-alerts { alert-id: alert-id }) err-alert-not-found))
+      (member-data (unwrap! (get-member-data tx-sender) err-not-found))
+    )
+    (asserts! (is-eq (get status alert) "active") err-alert-resolved)
+    (map-set crisis-responses
+      { alert-id: alert-id, responder: tx-sender }
+      {
+        response-type: response-type,
+        contact-info: contact-info,
+        responded-at: stacks-block-height
+      }
+    )
+    (map-set crisis-alerts
+      { alert-id: alert-id }
+      (merge alert { responder-count: (+ (get responder-count alert) u1) })
+    )
+    (update-contribution-score tx-sender u25)
+    (ok true)
+  )
+)
+
+(define-public (resolve-crisis-alert (alert-id uint))
+  (let
+    (
+      (alert (unwrap! (map-get? crisis-alerts { alert-id: alert-id }) err-alert-not-found))
+    )
+    (asserts! (is-eq (get status alert) "active") err-alert-resolved)
+    (map-set crisis-alerts
+      { alert-id: alert-id }
+      (merge alert { status: "resolved" })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-crisis-alert (alert-id uint))
+  (map-get? crisis-alerts { alert-id: alert-id })
+)
+
+(define-read-only (get-crisis-response (alert-id uint) (responder principal))
+  (map-get? crisis-responses { alert-id: alert-id, responder: responder })
 )
