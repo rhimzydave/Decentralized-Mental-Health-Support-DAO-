@@ -403,3 +403,133 @@
 (define-read-only (get-crisis-response (alert-id uint) (responder principal))
   (map-get? crisis-responses { alert-id: alert-id, responder: responder })
 )
+
+(define-data-var next-mentorship-id uint u1)
+
+(define-map mentors
+  { mentor-id: uint }
+  {
+    mentor-address: principal,
+    specializations: (string-ascii 100),
+    max-mentees: uint,
+    current-mentees: uint,
+    rating-total: uint,
+    rating-count: uint,
+    active: bool
+  }
+)
+
+(define-map mentor-lookup
+  { address: principal }
+  { mentor-id: uint }
+)
+
+(define-map mentorships
+  { mentorship-id: uint }
+  {
+    mentor: principal,
+    mentee: principal,
+    topic: (string-ascii 80),
+    start-block: uint,
+    status: (string-ascii 15),
+    completion-rating: uint
+  }
+)
+
+(define-public (register-as-mentor (specializations (string-ascii 100)) (max-mentees uint))
+  (let
+    (
+      (mentor-id (var-get next-mentorship-id))
+      (member-data (get-member-data tx-sender))
+    )
+    (asserts! (is-some member-data) err-not-found)
+    (asserts! (is-none (map-get? mentor-lookup { address: tx-sender })) err-unauthorized)
+    (asserts! (and (> max-mentees u0) (<= max-mentees u5)) err-invalid-amount)
+    (map-set mentors
+      { mentor-id: mentor-id }
+      {
+        mentor-address: tx-sender,
+        specializations: specializations,
+        max-mentees: max-mentees,
+        current-mentees: u0,
+        rating-total: u0,
+        rating-count: u0,
+        active: true
+      }
+    )
+    (map-set mentor-lookup { address: tx-sender } { mentor-id: mentor-id })
+    (var-set next-mentorship-id (+ mentor-id u1))
+    (update-contribution-score tx-sender u30)
+    (ok mentor-id)
+  )
+)
+
+(define-public (request-mentorship (mentor-address principal) (topic (string-ascii 80)))
+  (let
+    (
+      (mentorship-id (var-get next-mentorship-id))
+      (mentor-lookup-data (unwrap! (map-get? mentor-lookup { address: mentor-address }) err-not-found))
+      (mentor-data (unwrap! (map-get? mentors { mentor-id: (get mentor-id mentor-lookup-data) }) err-not-found))
+      (member-data (unwrap! (get-member-data tx-sender) err-not-found))
+    )
+    (asserts! (get active mentor-data) err-unauthorized)
+    (asserts! (< (get current-mentees mentor-data) (get max-mentees mentor-data)) err-insufficient-funds)
+    (map-set mentorships
+      { mentorship-id: mentorship-id }
+      {
+        mentor: mentor-address,
+        mentee: tx-sender,
+        topic: topic,
+        start-block: stacks-block-height,
+        status: "active",
+        completion-rating: u0
+      }
+    )
+    (map-set mentors
+      { mentor-id: (get mentor-id mentor-lookup-data) }
+      (merge mentor-data { current-mentees: (+ (get current-mentees mentor-data) u1) })
+    )
+    (var-set next-mentorship-id (+ mentorship-id u1))
+    (ok mentorship-id)
+  )
+)
+
+(define-public (complete-mentorship (mentorship-id uint) (rating uint))
+  (let
+    (
+      (mentorship (unwrap! (map-get? mentorships { mentorship-id: mentorship-id }) err-not-found))
+      (mentor-lookup-data (unwrap! (map-get? mentor-lookup { address: (get mentor mentorship) }) err-not-found))
+      (mentor-data (unwrap! (map-get? mentors { mentor-id: (get mentor-id mentor-lookup-data) }) err-not-found))
+    )
+    (asserts! (is-eq tx-sender (get mentee mentorship)) err-unauthorized)
+    (asserts! (is-eq (get status mentorship) "active") err-unauthorized)
+    (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-amount)
+    (map-set mentorships
+      { mentorship-id: mentorship-id }
+      (merge mentorship { status: "completed", completion-rating: rating })
+    )
+    (map-set mentors
+      { mentor-id: (get mentor-id mentor-lookup-data) }
+      (merge mentor-data {
+        current-mentees: (- (get current-mentees mentor-data) u1),
+        rating-total: (+ (get rating-total mentor-data) rating),
+        rating-count: (+ (get rating-count mentor-data) u1)
+      })
+    )
+    (update-contribution-score (get mentor mentorship) (+ u50 (* rating u10)))
+    (update-contribution-score tx-sender u20)
+    (ok true)
+  )
+)
+
+(define-read-only (get-mentor-info (mentor-address principal))
+  (match (map-get? mentor-lookup { address: mentor-address })
+    mentor-lookup-data
+    (map-get? mentors { mentor-id: (get mentor-id mentor-lookup-data) })
+    none
+  )
+)
+
+(define-read-only (get-mentorship (mentorship-id uint))
+  (map-get? mentorships { mentorship-id: mentorship-id })
+)
