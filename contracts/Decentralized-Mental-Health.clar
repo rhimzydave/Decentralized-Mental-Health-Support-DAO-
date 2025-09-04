@@ -10,6 +10,14 @@
 (define-constant err-alert-resolved (err u108))
 (define-constant err-not-responder (err u109))
 
+(define-constant badge-first-responder u1)
+(define-constant badge-top-voter u2)
+(define-constant badge-generous-donor u3)
+(define-constant badge-mentor-master u4)
+(define-constant badge-community-builder u5)
+
+(define-data-var next-badge-award-id uint u1)
+
 (define-data-var next-alert-id uint u1)
 
 (define-data-var next-proposal-id uint u1)
@@ -532,4 +540,90 @@
 
 (define-read-only (get-mentorship (mentorship-id uint))
   (map-get? mentorships { mentorship-id: mentorship-id })
+)
+
+
+(define-map user-badges
+  { user: principal, badge-type: uint }
+  { 
+    awarded-at: uint,
+    badge-level: uint,
+    award-id: uint
+  }
+)
+
+(define-map badge-metadata
+  { badge-type: uint }
+  {
+    name: (string-ascii 30),
+    description: (string-ascii 100),
+    requirement-value: uint
+  }
+)
+
+(define-public (initialize-badges)
+  (begin
+    (map-set badge-metadata { badge-type: badge-first-responder } 
+      { name: "First Responder", description: "Responded to your first crisis alert", requirement-value: u1 })
+    (map-set badge-metadata { badge-type: badge-top-voter } 
+      { name: "Democracy Champion", description: "Voted on 10+ proposals", requirement-value: u10 })
+    (map-set badge-metadata { badge-type: badge-generous-donor } 
+      { name: "Generous Soul", description: "Contributed 1000+ STX to treasury", requirement-value: u1000 })
+    (map-set badge-metadata { badge-type: badge-mentor-master } 
+      { name: "Mentor Legend", description: "Completed 5+ mentorship sessions", requirement-value: u5 })
+    (map-set badge-metadata { badge-type: badge-community-builder } 
+      { name: "Community Builder", description: "Helped 20+ support requests", requirement-value: u20 })
+    (ok true)
+  )
+)
+
+(define-public (award-badge (user principal) (badge-type uint))
+  (let
+    (
+      (award-id (var-get next-badge-award-id))
+      (existing-badge (map-get? user-badges { user: user, badge-type: badge-type }))
+    )
+    (asserts! (is-none existing-badge) err-unauthorized)
+    (map-set user-badges 
+      { user: user, badge-type: badge-type }
+      {
+        awarded-at: stacks-block-height,
+        badge-level: u1,
+        award-id: award-id
+      }
+    )
+    (var-set next-badge-award-id (+ award-id u1))
+    (update-contribution-score user u100)
+    (ok award-id)
+  )
+)
+
+(define-public (check-and-award-achievements (user principal))
+  (let
+    (
+      (member-data (unwrap! (get-member-data user) err-not-found))
+      (contribution-score (get contribution-score member-data))
+    )
+    (if (and (>= contribution-score u1000) (is-none (map-get? user-badges { user: user, badge-type: badge-generous-donor })))
+      (begin (try! (award-badge user badge-generous-donor)) true)
+      true
+    )
+    (if (and (>= contribution-score u500) (is-none (map-get? user-badges { user: user, badge-type: badge-community-builder })))
+      (begin (try! (award-badge user badge-community-builder)) true)
+      true
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-user-badge (user principal) (badge-type uint))
+  (map-get? user-badges { user: user, badge-type: badge-type })
+)
+
+(define-read-only (get-badge-info (badge-type uint))
+  (map-get? badge-metadata { badge-type: badge-type })
+)
+
+(define-read-only (has-badge (user principal) (badge-type uint))
+  (is-some (map-get? user-badges { user: user, badge-type: badge-type }))
 )
