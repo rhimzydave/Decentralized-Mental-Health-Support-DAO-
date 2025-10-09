@@ -627,3 +627,101 @@
 (define-read-only (has-badge (user principal) (badge-type uint))
   (is-some (map-get? user-badges { user: user, badge-type: badge-type }))
 )
+
+
+(define-data-var next-check-in-pair-id uint u1)
+
+(define-map check-in-pairs
+  { pair-id: uint }
+  {
+    member-one: principal,
+    member-two: principal,
+    frequency-blocks: uint,
+    last-check-in: uint,
+    current-streak: uint,
+    total-check-ins: uint,
+    active: bool
+  }
+)
+
+(define-map pair-lookup
+  { member: principal, partner: principal }
+  { pair-id: uint }
+)
+
+(define-public (create-check-in-pair (partner principal) (frequency-blocks uint))
+  (let
+    (
+      (pair-id (var-get next-check-in-pair-id))
+      (member-data (unwrap! (get-member-data tx-sender) err-not-found))
+      (partner-data (unwrap! (get-member-data partner) err-not-found))
+    )
+    (asserts! (not (is-eq tx-sender partner)) err-unauthorized)
+    (asserts! (and (>= frequency-blocks u144) (<= frequency-blocks u1008)) err-invalid-amount)
+    (map-set check-in-pairs
+      { pair-id: pair-id }
+      {
+        member-one: tx-sender,
+        member-two: partner,
+        frequency-blocks: frequency-blocks,
+        last-check-in: stacks-block-height,
+        current-streak: u0,
+        total-check-ins: u0,
+        active: true
+      }
+    )
+    (map-set pair-lookup { member: tx-sender, partner: partner } { pair-id: pair-id })
+    (map-set pair-lookup { member: partner, partner: tx-sender } { pair-id: pair-id })
+    (var-set next-check-in-pair-id (+ pair-id u1))
+    (ok pair-id)
+  )
+)
+
+(define-public (log-check-in (pair-id uint))
+  (let
+    (
+      (pair (unwrap! (map-get? check-in-pairs { pair-id: pair-id }) err-not-found))
+      (is-participant (or (is-eq tx-sender (get member-one pair)) (is-eq tx-sender (get member-two pair))))
+      (blocks-since-last (- stacks-block-height (get last-check-in pair)))
+      (is-on-time (<= blocks-since-last (* (get frequency-blocks pair) u2)))
+      (new-streak (if is-on-time (+ (get current-streak pair) u1) u1))
+      (streak-bonus (* new-streak u5))
+    )
+    (asserts! is-participant err-unauthorized)
+    (asserts! (get active pair) err-unauthorized)
+    (map-set check-in-pairs
+      { pair-id: pair-id }
+      (merge pair {
+        last-check-in: stacks-block-height,
+        current-streak: new-streak,
+        total-check-ins: (+ (get total-check-ins pair) u1)
+      })
+    )
+    (update-contribution-score (get member-one pair) (+ u15 streak-bonus))
+    (update-contribution-score (get member-two pair) (+ u15 streak-bonus))
+    (ok new-streak)
+  )
+)
+
+(define-public (deactivate-check-in-pair (pair-id uint))
+  (let
+    (
+      (pair (unwrap! (map-get? check-in-pairs { pair-id: pair-id }) err-not-found))
+      (is-participant (or (is-eq tx-sender (get member-one pair)) (is-eq tx-sender (get member-two pair))))
+    )
+    (asserts! is-participant err-unauthorized)
+    (map-set check-in-pairs { pair-id: pair-id } (merge pair { active: false }))
+    (ok true)
+  )
+)
+
+(define-read-only (get-check-in-pair (pair-id uint))
+  (map-get? check-in-pairs { pair-id: pair-id })
+)
+
+(define-read-only (get-pair-by-members (member principal) (partner principal))
+  (match (map-get? pair-lookup { member: member, partner: partner })
+    lookup-data (map-get? check-in-pairs { pair-id: (get pair-id lookup-data) })
+    none
+  )
+)
