@@ -16,6 +16,14 @@
 (define-constant badge-mentor-master u4)
 (define-constant badge-community-builder u5)
 
+(define-constant err-invalid-mood (err u110))
+(define-constant err-already-logged-today (err u111))
+(define-constant err-commitment-mismatch (err u112))
+
+(define-data-var next-journal-id uint u1)
+(define-data-var community-mood-sum uint u0)
+(define-data-var community-mood-count uint u0)
+
 (define-data-var next-badge-award-id uint u1)
 
 (define-data-var next-alert-id uint u1)
@@ -724,4 +732,88 @@
     lookup-data (map-get? check-in-pairs { pair-id: (get pair-id lookup-data) })
     none
   )
+)
+
+(define-map journal-entries
+  { entry-id: uint }
+  {
+    commitment-hash: (buff 32),
+    mood-score: (optional uint),
+    logged-block: uint,
+    revealed: bool
+  }
+)
+
+(define-map user-journal-state
+  { user: principal }
+  {
+    current-streak: uint,
+    longest-streak: uint,
+    total-entries: uint,
+    last-log-block: uint,
+    average-mood: uint
+  }
+)
+
+(define-map daily-log-tracker
+  { user: principal, day-key: uint }
+  { logged: bool }
+)
+
+(define-public (log-wellness-entry (mood-score uint) (commitment (buff 32)))
+  (let
+    (
+      (entry-id (var-get next-journal-id))
+      (member-data (unwrap! (get-member-data tx-sender) err-not-found))
+      (day-key (/ stacks-block-height u144))
+      (current-state (default-to 
+        { current-streak: u0, longest-streak: u0, total-entries: u0, last-log-block: u0, average-mood: u5 }
+        (map-get? user-journal-state { user: tx-sender })))
+      (blocks-since-last (- stacks-block-height (get last-log-block current-state)))
+      (is-consecutive (<= blocks-since-last u288))
+      (new-streak (if (and is-consecutive (> (get current-streak current-state) u0)) 
+                      (+ (get current-streak current-state) u1) 
+                      u1))
+      (new-longest (if (> new-streak (get longest-streak current-state)) 
+                       new-streak 
+                       (get longest-streak current-state)))
+      (streak-bonus (if (> new-streak u6) (* (/ new-streak u7) u10) u0))
+    )
+    (asserts! (and (>= mood-score u1) (<= mood-score u10)) err-invalid-mood)
+    (asserts! (is-none (map-get? daily-log-tracker { user: tx-sender, day-key: day-key })) err-already-logged-today)
+    
+    (map-set journal-entries { entry-id: entry-id }
+      { commitment-hash: commitment, mood-score: (some mood-score), logged-block: stacks-block-height, revealed: false })
+    (map-set daily-log-tracker { user: tx-sender, day-key: day-key } { logged: true })
+    (map-set user-journal-state { user: tx-sender }
+      (merge current-state {
+        current-streak: new-streak,
+        longest-streak: new-longest,
+        total-entries: (+ (get total-entries current-state) u1),
+        last-log-block: stacks-block-height,
+        average-mood: (/ (+ (* (get average-mood current-state) (get total-entries current-state)) mood-score)
+                         (+ (get total-entries current-state) u1))
+      }))
+    
+    (var-set community-mood-sum (+ (var-get community-mood-sum) mood-score))
+    (var-set community-mood-count (+ (var-get community-mood-count) u1))
+    (var-set next-journal-id (+ entry-id u1))
+    (update-contribution-score tx-sender (+ u5 streak-bonus))
+    (ok { entry-id: entry-id, streak: new-streak })
+  )
+)
+
+(define-read-only (get-wellness-stats (user principal))
+  (map-get? user-journal-state { user: user })
+)
+
+(define-read-only (get-community-mood-average)
+  (if (> (var-get community-mood-count) u0)
+    (ok (/ (* (var-get community-mood-sum) u100) (var-get community-mood-count)))
+    (ok u500)
+  )
+)
+
+(define-read-only (get-journal-entry (entry-id uint))
+  (map-get? journal-entries { entry-id: entry-id })
 )
